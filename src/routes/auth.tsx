@@ -40,6 +40,7 @@ function AuthPage() {
   const [otpTimer, setOtpTimer] = useState(0);
   const [generatedOtp, setGeneratedOtp] = useState("");
   const [isNewUser, setIsNewUser] = useState(false);
+  const [isRealOtp, setIsRealOtp] = useState(false);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
 
   // New User Registration Form State (for OTP new users)
@@ -80,59 +81,106 @@ function AuthPage() {
     };
   }, [otpTimer]);
 
-  const sendOtpCode = (e: React.FormEvent) => {
+  const sendOtpCode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!phone || phone.length < 10) {
       toast.error("Please enter a valid 10-digit mobile number");
       return;
     }
     setLoading(true);
-    setTimeout(() => {
-      setLoading(false);
+    setIsRealOtp(false);
+
+    try {
+      // Attempt real Supabase OTP send
+      const { data, error } = await supabase.auth.signInWithOtp({
+        phone: `+91${phone.trim()}`,
+      });
+
+      if (error) {
+        // SMS Gateway not configured in Supabase dashboard
+        console.warn("Supabase OTP failed, falling back to mock:", error.message);
+        toast.info("Real SMS gateway not configured. Running in Demo Mode (Code: 123456).");
+        setGeneratedOtp("123456");
+        setIsRealOtp(false);
+      } else {
+        toast.success("Verification code sent to your mobile number!");
+        setIsRealOtp(true);
+      }
       setOtpSent(true);
       setOtpTimer(60);
-      const code = "123456"; // stable demo OTP
-      setGeneratedOtp(code);
-      toast.success("Verification code sent successfully!");
-    }, 800);
+    } catch (err) {
+      // Fallback
+      toast.info("Falling back to Demo Mode. Use code 123456.");
+      setGeneratedOtp("123456");
+      setIsRealOtp(false);
+      setOtpSent(true);
+      setOtpTimer(60);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const verifyOtpCode = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (otp !== generatedOtp) {
-      toast.error("Invalid OTP. Please enter 123456");
-      return;
-    }
-
     setLoading(true);
-    // Under the hood, we use phone_xxx@edupath.ts as a stable Supabase username
-    const mockEmail = `phone_${phone.trim()}@edupath.ts`;
-    const mockPassword = `phone_auth_secret_${phone.trim()}`;
 
     try {
-      // Try to sign in first
-      const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
-        email: mockEmail,
-        password: mockPassword,
-      });
+      if (isRealOtp) {
+        // Verify via actual Supabase OTP session
+        const { data, error } = await supabase.auth.verifyOtp({
+          phone: `+91${phone.trim()}`,
+          token: otp,
+          type: "sms",
+        });
 
-      if (signInError) {
-        // User does not exist, trigger Registration form view
-        toast.info("Number verified. Please complete your registration details.");
-        setIsNewUser(true);
+        if (error) throw error;
+
+        toast.success("Mobile number verified successfully!");
+        if (data.user) {
+          // Check if profile exists in database
+          const { data: profile } = await supabase.from("profiles").select("id").eq("user_id", data.user.id).maybeSingle();
+          if (!profile) {
+            setIsNewUser(true); // show registration form
+          } else {
+            const isPaid = localStorage.getItem(`premium_${data.user.id}`) === "paid";
+            if (!isPaid) {
+              setPendingUserId(data.user.id);
+            }
+          }
+        }
       } else {
-        toast.success("Signed in successfully!");
-        if (signInData.user) {
-          // Check if user is premium
-          const isPaid = localStorage.getItem(`premium_${signInData.user.id}`) === "paid";
-          if (!isPaid) {
-            // Check if they want to pay now
-            setPendingUserId(signInData.user.id);
+        // Verify via Demo OTP credentials fallback
+        if (otp !== generatedOtp) {
+          toast.error("Invalid OTP. Please enter 123456");
+          setLoading(false);
+          return;
+        }
+
+        const mockEmail = `phone_${phone.trim()}@edupath.ts`;
+        const mockPassword = `phone_auth_secret_${phone.trim()}`;
+
+        // Attempt login using generated credentials
+        const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
+          email: mockEmail,
+          password: mockPassword,
+        });
+
+        if (signInError) {
+          // User doesn't exist, trigger profile registration
+          toast.info("Number verified. Please complete your registration details.");
+          setIsNewUser(true);
+        } else {
+          toast.success("Signed in successfully (Demo Mode)!");
+          if (signInData.user) {
+            const isPaid = localStorage.getItem(`premium_${signInData.user.id}`) === "paid";
+            if (!isPaid) {
+              setPendingUserId(signInData.user.id);
+            }
           }
         }
       }
-    } catch (err) {
-      toast.error("Authentication failed. Standard email fallback can be used.");
+    } catch (err: any) {
+      toast.error(err.message || "OTP verification failed");
     } finally {
       setLoading(false);
     }
